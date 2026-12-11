@@ -204,6 +204,8 @@ namespace PcCleaner
         public bool Denied;
     }
 
+    public class BigFile { public string Path; public long Size; public DateTime Write; }
+
     public class DriveTree
     {
         public DirNode Root;
@@ -211,6 +213,23 @@ namespace PcCleaner
         public volatile string Current = "";
         public long FilesSeen;
         public volatile bool Cancel;
+
+        // The biggest files seen during the scan (kept to a few hundred).
+        public List<BigFile> Big = new List<BigFile>();
+        long bigMin = 20L * 1024 * 1024;
+
+        void AddBig(string path, long size, DateTime wt)
+        {
+            if (size < bigMin) return;
+            BigFile b = new BigFile(); b.Path = path; b.Size = size; b.Write = wt;
+            Big.Add(b);
+            if (Big.Count >= 600)
+            {
+                Big.Sort(delegate(BigFile x, BigFile y) { return y.Size.CompareTo(x.Size); });
+                Big.RemoveRange(300, Big.Count - 300);
+                bigMin = Big[Big.Count - 1].Size;
+            }
+        }
 
         public void Build(string drive) { Root = Scan(drive, null, 0); }
 
@@ -230,6 +249,7 @@ namespace PcCleaner
                 if ((a & Fs.CLOUD) != 0) return;
                 n.OwnSize += size; n.OwnFiles++;
                 if (wt > n.Newest) n.Newest = wt;
+                AddBig(Fs.Join(dir, name), size, wt);
             });
             if (!ok) n.Denied = true;
             Interlocked.Add(ref FilesSeen, n.OwnFiles);
@@ -570,6 +590,17 @@ namespace PcCleaner
                 AddCache(items, tree, safePaths, "Graphics shader cache", 0, L + @"\D3DSCache", L + @"\NVIDIA\DXCache", L + @"\NVIDIA\GLCache", L + @"\AMD\DxCache", L + @"\AMD\GLCache");
                 AddCache(items, tree, safePaths, "Crash dumps", 0, L + @"\CrashDumps");
                 AddCache(items, tree, safePaths, "Windows error reports (yours)", 0, L + @"\Microsoft\Windows\WER\ReportArchive", L + @"\Microsoft\Windows\WER\ReportQueue");
+                AddCacheN(items, tree, safePaths, "Windows picture preview cache (thumbnails)", "Windows makes the previews again", 0, L + @"\Microsoft\Windows\Explorer");
+                AddCacheN(items, tree, safePaths, "Old internet cache (Windows)", "Temporary internet files", 0, L + @"\Microsoft\Windows\INetCache");
+                const string bnote = "Only the cache. Passwords, history and bookmarks stay. Close the browser first";
+                AddCacheN(items, tree, safePaths, "Chrome cache", bnote, 0, BrowserCaches(L + @"\Google\Chrome\User Data"));
+                AddCacheN(items, tree, safePaths, "Edge cache", bnote, 0, BrowserCaches(L + @"\Microsoft\Edge\User Data"));
+                AddCacheN(items, tree, safePaths, "Brave cache", bnote, 0, BrowserCaches(L + @"\BraveSoftware\Brave-Browser\User Data"));
+                AddCacheN(items, tree, safePaths, "Firefox cache", bnote, 0, FirefoxCaches(L + @"\Mozilla\Firefox\Profiles"));
+                AddCacheN(items, tree, safePaths, "Chat app caches (Discord, Slack, Teams)", "Only the cache. Chats and logins stay. Close the app first", 0,
+                    R + @"\discord\Cache", R + @"\discord\Code Cache", R + @"\discord\GPUCache",
+                    R + @"\Slack\Cache", R + @"\Slack\Code Cache", R + @"\Slack\GPUCache",
+                    R + @"\Microsoft\Teams\Cache", R + @"\Microsoft\Teams\Code Cache", R + @"\Microsoft\Teams\GPUCache");
             }
 
             try
@@ -671,10 +702,21 @@ namespace PcCleaner
                     string word = Regex.Split(leaf.TrimStart('.'), @"[\s\-_\.]+").FirstOrDefault(w => w.Length >= 3);
                     AppInfo owner = word == null ? null : apps.FirstOrDefault(x => ((x.Name ?? "") + " " + (x.Publisher ?? "")).IndexOf(word, StringComparison.OrdinalIgnoreCase) >= 0);
                     string note; bool sel = true; string known;
+                    bool isKnown = Known.TryGetValue(leaf, out known);
+                    bool inHomeRoot = string.Equals(Path.GetDirectoryName(fp), H, StringComparison.OrdinalIgnoreCase);
+                    if (inHomeRoot && !leaf.StartsWith(".") && !isKnown)
+                    {
+                        // A normal folder directly in the user folder is most likely the user's own work. Never offer it for deletion.
+                        CleanItem own = NewItem(Group.Keep, Kind.Info, "Folder: " + leaf, "Looks like your own folder - never deleted here. Open it in Explorer to check", false);
+                        own.Paths.Add(fp); own.Bytes = st.Bytes; own.Last = st.Newest;
+                        items.Add(own);
+                        continue;
+                    }
                     if (Safety.InUse(fp)) { note = "IN USE by a running program - close it first"; sel = false; }
-                    else if (Known.TryGetValue(leaf, out known)) note = known;
+                    else if (isKnown) note = known;
                     else if (owner != null) note = "Data of installed app '" + owner.Name + "' - deleting resets it";
-                    else note = "No installed app found - probably left over";
+                    else if (inHomeRoot) note = "Data of a tool or program - look inside before deleting";
+                    else note = "No installed app with this name found - may be left over. Look inside before deleting";
                     CleanItem it = NewItem(Group.Review, Kind.Folder, "Folder: " + leaf, note, sel);
                     it.Paths.Add(fp); it.Bytes = st.Bytes; it.Last = st.Newest;
                     items.Add(it);
@@ -752,9 +794,44 @@ namespace PcCleaner
             return it;
         }
 
+        // Cache folders of every profile of a Chromium browser (Chrome, Edge, Brave).
+        static string[] BrowserCaches(string userData)
+        {
+            List<string> l = new List<string>();
+            try
+            {
+                if (!Directory.Exists(userData)) return l.ToArray();
+                foreach (string prof in Directory.GetDirectories(userData))
+                {
+                    string leaf = Path.GetFileName(prof);
+                    if (leaf != "Default" && !leaf.StartsWith("Profile ", StringComparison.OrdinalIgnoreCase)) continue;
+                    l.Add(prof + @"\Cache"); l.Add(prof + @"\Code Cache"); l.Add(prof + @"\GPUCache");
+                }
+            }
+            catch { }
+            return l.ToArray();
+        }
+
+        static string[] FirefoxCaches(string profiles)
+        {
+            List<string> l = new List<string>();
+            try
+            {
+                if (!Directory.Exists(profiles)) return l.ToArray();
+                foreach (string prof in Directory.GetDirectories(profiles)) l.Add(prof + @"\cache2");
+            }
+            catch { }
+            return l.ToArray();
+        }
+
         static void AddCache(List<CleanItem> items, DriveTree tree, List<string> safePaths, string name, int olderDays, params string[] paths)
         {
-            CleanItem it = NewItem(Group.Safe, Kind.Cache, name, "Rebuilds itself when needed", true);
+            AddCacheN(items, tree, safePaths, name, "Rebuilds itself when needed", olderDays, paths);
+        }
+
+        static void AddCacheN(List<CleanItem> items, DriveTree tree, List<string> safePaths, string name, string note, int olderDays, params string[] paths)
+        {
+            CleanItem it = NewItem(Group.Safe, Kind.Cache, name, note, true);
             it.OlderDays = olderDays;
             foreach (string p in paths)
             {

@@ -35,7 +35,7 @@ param(
 
 $ErrorActionPreference = 'Continue'
 Set-StrictMode -Off
-$Version = '0.1.0'
+$Version = '1.1.0'
 
 # ---------------------------------------------------------------- setup ----
 $Root = $PSScriptRoot
@@ -407,10 +407,17 @@ foreach ($fp in $candidates) {
     $sel = $true
     $known = $null
     foreach ($kk in $KnownFolders.Keys) { if ($leaf -ieq $kk) { $known = $KnownFolders[$kk] } }
+    $inHomeRoot = ((Split-Path $fp -Parent) -ieq $UserHome)
+    if ($inHomeRoot -and -not $leaf.StartsWith('.') -and -not $known) {
+        # a normal folder directly in the user folder is most likely the user's own work - never offer it for deletion
+        Add-Item 'KEEP' 'Info' "Folder: $leaf" $fp $r.Bytes $r.Newest 'Looks like your own folder - never deleted here' $false $null
+        continue
+    }
     if (Test-InUse $fp) { $note = 'IN USE by a running program - close it first'; $sel = $false }
     elseif ($known) { $note = $known }
     elseif ($owner) { $note = "Data of installed app '$($owner.Name)' - deleting resets it" }
-    else { $note = 'No installed app found - likely leftover' }
+    elseif ($inHomeRoot) { $note = 'Data of a tool or program - look inside before deleting' }
+    else { $note = 'No installed app with this name found - may be left over. Look inside before deleting' }
     Add-Item 'REVIEW' 'Folder' "Folder: $leaf" $fp $r.Bytes $r.Newest $note $sel $null
 }
 
