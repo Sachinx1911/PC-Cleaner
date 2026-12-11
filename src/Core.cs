@@ -6,6 +6,7 @@ using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -64,6 +65,45 @@ namespace PcCleaner
         [DllImport("user32.dll")]
         public static extern bool DestroyIcon(IntPtr h);
 
+        // --- for the duplicate finder: is this the same file under two names (hard link)?
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BY_HANDLE_FILE_INFORMATION
+        {
+            public uint Attr;
+            public uint CLow, CHigh, ALow, AHigh, WLow, WHigh;   // three FILETIMEs (kept as uints so nothing gets padded)
+            public uint Vol, SizeHigh, SizeLow, Links, IndexHigh, IndexLow;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool GetFileInformationByHandle(Microsoft.Win32.SafeHandles.SafeFileHandle h, out BY_HANDLE_FILE_INFORMATION info);
+
+        // --- for the Recycle Bin: the structure is packed differently in 32-bit and 64-bit Windows
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct SHFILEOPSTRUCT64
+        {
+            public IntPtr hwnd; public uint wFunc;
+            [MarshalAs(UnmanagedType.LPWStr)] public string pFrom;
+            [MarshalAs(UnmanagedType.LPWStr)] public string pTo;
+            public ushort fFlags;
+            [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpszProgressTitle;
+        }
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode, Pack = 1)]
+        public struct SHFILEOPSTRUCT32
+        {
+            public IntPtr hwnd; public uint wFunc;
+            [MarshalAs(UnmanagedType.LPWStr)] public string pFrom;
+            [MarshalAs(UnmanagedType.LPWStr)] public string pTo;
+            public ushort fFlags;
+            [MarshalAs(UnmanagedType.Bool)] public bool fAnyOperationsAborted;
+            public IntPtr hNameMappings;
+            [MarshalAs(UnmanagedType.LPWStr)] public string lpszProgressTitle;
+        }
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")]
+        public static extern int SHFileOperation64(ref SHFILEOPSTRUCT64 op);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, EntryPoint = "SHFileOperationW")]
+        public static extern int SHFileOperation32(ref SHFILEOPSTRUCT32 op);
+
         public static Icon SmallIcon(string name, bool dir)
         {
             SHFILEINFO fi = new SHFILEINFO();
@@ -103,6 +143,31 @@ namespace PcCleaner
         }
 
         public static string Join(string dir, string name) { return dir + "\\" + name; }
+
+        // Moves one file to the Recycle Bin, so it can be restored. If Windows cannot recycle it (too big for the bin),
+        // Windows itself asks before deleting for good. Returns true only when the file is really gone from its place.
+        public static bool Recycle(string path)
+        {
+            const ushort flags = 0x40 | 0x10 | 0x4 | 0x400 | 0x4000;   // allow undo, no confirm, silent, no error box, warn if it would delete for good
+            int hr; bool aborted;
+            try
+            {
+                if (IntPtr.Size == 8)
+                {
+                    Native.SHFILEOPSTRUCT64 op = new Native.SHFILEOPSTRUCT64();
+                    op.wFunc = 3; op.pFrom = path + "\0\0"; op.fFlags = flags;
+                    hr = Native.SHFileOperation64(ref op); aborted = op.fAnyOperationsAborted;
+                }
+                else
+                {
+                    Native.SHFILEOPSTRUCT32 op = new Native.SHFILEOPSTRUCT32();
+                    op.wFunc = 3; op.pFrom = path + "\0\0"; op.fFlags = flags;
+                    hr = Native.SHFileOperation32(ref op); aborted = op.fAnyOperationsAborted;
+                }
+            }
+            catch { return false; }
+            return hr == 0 && !aborted && !File.Exists(path);
+        }
 
         public static bool List(string dir, EntryCallback cb)
         {
@@ -216,12 +281,16 @@ namespace PcCleaner
 
         // The biggest files seen during the scan (kept to a few hundred).
         public List<BigFile> Big = new List<BigFile>();
+        // Every file of 1 MB and more (the duplicate finder compares these).
+        public List<BigFile> Sized = new List<BigFile>();
         long bigMin = 20L * 1024 * 1024;
 
         void AddBig(string path, long size, DateTime wt)
         {
-            if (size < bigMin) return;
+            if (size < 1024 * 1024) return;
             BigFile b = new BigFile(); b.Path = path; b.Size = size; b.Write = wt;
+            Sized.Add(b);
+            if (size < bigMin) return;
             Big.Add(b);
             if (Big.Count >= 600)
             {
@@ -287,6 +356,27 @@ namespace PcCleaner
         public static string SysDrive, Home, Local, Roaming, Downloads, AppDir, WinDir;
         public static List<string> Blocked = new List<string>();
         public static List<string> NeverRoots = new List<string>();
+        public static List<string> DupExcluded = new List<string>();
+        static readonly string[] CodeDirs = { "\\node_modules\\", "\\site-packages\\", "\\__pycache__\\", "\\venv\\", "\\vendor\\", "\\steamapps\\" };
+
+        // Where the duplicate finder may look: only the user's own files. Never Windows, programs, app data, OneDrive or tool folders.
+        public static bool InDupScope(string p)
+        {
+            if (string.IsNullOrEmpty(p) || Home == null) return false;
+            if (p.IndexOf("\\$Recycle.Bin\\", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            if (p.IndexOf("\\System Volume Information\\", StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            foreach (string b in DupExcluded) if (Under(p, b)) return false;
+            // parts of programs and code projects: two equal files there are both needed
+            int dot = p.IndexOf("\\.", StringComparison.Ordinal);   // a folder whose name starts with a dot (.git, .venv, .cache ...)
+            if (dot >= 0 && dot < p.LastIndexOf('\\')) return false;
+            foreach (string seg in CodeDirs) if (p.IndexOf(seg, StringComparison.OrdinalIgnoreCase) >= 0) return false;
+            if (OnDrive(p, SysDrive))
+            {
+                if (!Under(p, Home) || p.Length <= Home.Length + 1) return false;
+                if (p[Home.Length + 1] == '.') return false;   // tool folders such as .nuget, .cache, .vscode
+            }
+            return true;
+        }
         public static List<KeyValuePair<string, string>> UserFolders = new List<KeyValuePair<string, string>>();
         static List<string> running = new List<string>();
 
@@ -333,6 +423,20 @@ namespace PcCleaner
             };
             foreach (string x in b) { string n = Fs.Norm(x); if (n != null && n.Length > 3) Blocked.Add(n); }
             foreach (KeyValuePair<string, string> kv in UserFolders) if (kv.Value != null) Blocked.Add(kv.Value);
+
+            DupExcluded.Clear();
+            string[] de = {
+                WinDir,
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+                Environment.GetEnvironmentVariable("ProgramW6432"),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+                Environment.GetEnvironmentVariable("OneDrive"),
+                Environment.GetEnvironmentVariable("OneDriveConsumer"),
+                Environment.GetEnvironmentVariable("OneDriveCommercial"),
+                Fs.Join(Home, ".ssh"), Fs.Join(Home, ".gnupg"), Fs.Join(Home, "AppData"), AppDir
+            };
+            foreach (string x in de) { string n = Fs.Norm(x); if (n != null && n.Length > 3) DupExcluded.Add(n); }
 
             NeverRoots.Clear();
             string[] r = { SysDrive, Home, Local, Roaming, Fs.Join(Local, "Programs"), Fs.Join(Home, ".cache"),
@@ -849,6 +953,144 @@ namespace PcCleaner
     }
 
     // ------------------------------------------------------------------ helpers
+    // ------------------------------------------------------------------ duplicate files
+    public class DupFile { public string Path; public long Size; public DateTime Write; public DupGroup Group; }
+
+    public class DupGroup
+    {
+        public long Size;
+        public List<DupFile> Files = new List<DupFile>();   // newest first
+        public long Wasted { get { return Size * Math.Max(0, Files.Count - 1); } }
+    }
+
+    // Finds files with the same content, cheapest step first, each step only on what the one before left:
+    //   1. the same size (already known from the scan, no disk access)
+    //   2. the same first 64 KB (one short read each); two names of one file (hard links) count as one file
+    //   3. the same whole content
+    // A file that cannot be read, or that changed since the scan, is skipped and counted. It only reads.
+    public class DupSearch
+    {
+        public volatile bool Cancel;
+        public volatile string Phase = "";
+        public long Done, Total, Skipped;
+        public List<DupGroup> Groups = new List<DupGroup>();
+        const int Head = 64 * 1024;
+
+        public void Run(List<BigFile> all, long minBytes)
+        {
+            Phase = "Comparing file sizes";
+            Dictionary<long, List<BigFile>> bySize = new Dictionary<long, List<BigFile>>();
+            foreach (BigFile f in all)
+            {
+                if (Cancel) return;
+                if (f.Size < minBytes || !Safety.InDupScope(f.Path)) continue;
+                List<BigFile> l;
+                if (!bySize.TryGetValue(f.Size, out l)) { l = new List<BigFile>(); bySize[f.Size] = l; }
+                l.Add(f);
+            }
+            List<List<BigFile>> step1 = bySize.Values.Where(x => x.Count > 1).ToList();
+
+            Phase = "Reading the start of each file";
+            Total = step1.Sum(x => (long)x.Count); Done = 0;
+            List<List<BigFile>> step2 = new List<List<BigFile>>();
+            foreach (List<BigFile> g in step1)
+            {
+                Dictionary<string, List<BigFile>> byHead = new Dictionary<string, List<BigFile>>();
+                HashSet<string> ids = new HashSet<string>();
+                foreach (BigFile f in g)
+                {
+                    if (Cancel) return;
+                    Interlocked.Increment(ref Done);
+                    string id;
+                    string h = Hash(f, Head, out id);
+                    if (h == null) { Interlocked.Increment(ref Skipped); continue; }
+                    if (id != null && !ids.Add(id)) continue;   // another name of a file we already have
+                    List<BigFile> l;
+                    if (!byHead.TryGetValue(h, out l)) { l = new List<BigFile>(); byHead[h] = l; }
+                    l.Add(f);
+                }
+                foreach (List<BigFile> l in byHead.Values) if (l.Count > 1) step2.Add(l);
+            }
+
+            Phase = "Comparing whole files";
+            Total = step2.Sum(x => (long)x.Count); Done = 0;
+            List<DupGroup> res = new List<DupGroup>();
+            foreach (List<BigFile> g in step2)
+            {
+                Dictionary<string, List<BigFile>> byAll = new Dictionary<string, List<BigFile>>();
+                foreach (BigFile f in g)
+                {
+                    if (Cancel) return;
+                    Interlocked.Increment(ref Done);
+                    string id;
+                    string h = f.Size <= Head ? "same" : Hash(f, long.MaxValue, out id);
+                    if (h == null) { Interlocked.Increment(ref Skipped); continue; }
+                    List<BigFile> l;
+                    if (!byAll.TryGetValue(h, out l)) { l = new List<BigFile>(); byAll[h] = l; }
+                    l.Add(f);
+                }
+                foreach (List<BigFile> l in byAll.Values)
+                {
+                    if (l.Count < 2) continue;
+                    DupGroup dg = new DupGroup();
+                    dg.Size = l[0].Size;
+                    foreach (BigFile f in l.OrderByDescending(x => x.Write))
+                    {
+                        DupFile d = new DupFile(); d.Path = f.Path; d.Size = f.Size; d.Write = f.Write; d.Group = dg;
+                        dg.Files.Add(d);
+                    }
+                    res.Add(dg);
+                }
+            }
+            if (Cancel) return;
+            Groups = res.OrderByDescending(x => x.Wasted).ToList();
+            Phase = "";
+        }
+
+        // Still the file the scan saw? (same size and time, a real local file)
+        public static bool Unchanged(string path, long size, DateTime write)
+        {
+            try
+            {
+                FileInfo fi = new FileInfo(path);
+                if (!fi.Exists) return false;
+                uint a = (uint)fi.Attributes;
+                if ((a & (Fs.REPARSE | Fs.CLOUD | Fs.DIR)) != 0) return false;
+                return fi.Length == size && fi.LastWriteTime == write;
+            }
+            catch { return false; }
+        }
+
+        string Hash(BigFile f, long limit, out string id)
+        {
+            id = null;
+            try
+            {
+                if (!Unchanged(f.Path, f.Size, f.Write)) return null;
+                using (FileStream fs = new FileStream(f.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.SequentialScan))
+                using (SHA256 sha = new SHA256Cng())
+                {
+                    Native.BY_HANDLE_FILE_INFORMATION bi;
+                    if (Native.GetFileInformationByHandle(fs.SafeFileHandle, out bi) && bi.Links > 1)
+                        id = bi.Vol + ":" + bi.IndexHigh + ":" + bi.IndexLow;
+                    byte[] buf = new byte[limit <= Head ? Head : 1 << 20];
+                    long left = limit;
+                    while (left > 0)
+                    {
+                        if (Cancel) return null;
+                        int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, left));
+                        if (n <= 0) break;
+                        sha.TransformBlock(buf, 0, n, null, 0);
+                        left -= n;
+                    }
+                    sha.TransformFinalBlock(buf, 0, 0);
+                    return Convert.ToBase64String(sha.Hash);
+                }
+            }
+            catch { return null; }
+        }
+    }
+
     static class Fmt
     {
         public static string Size(long b)
